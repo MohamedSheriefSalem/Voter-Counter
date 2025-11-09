@@ -1,0 +1,281 @@
+import React, { useState, useEffect, useRef } from 'react'
+
+// Simple single-file React app. Uses Tailwind classes for styling.
+// Features:
+// - Local users (admin + users) stored in localStorage
+// - Login with role selection
+// - Camera capture using getUserMedia
+// - OCR using Tesseract.js (browser) to extract ID number and name from card image
+// - Stores voter records (nationalID, nameFromCard, imageData, registeredBy)
+// - Counters per user and admin totals
+
+// IMPORTANT: This file is meant as a starting point. To run: create a React app (e.g. with Vite or create-react-app), add Tailwind, paste this file into src/App.jsx and install tesseract.js
+
+/*
+How to run locally (quick):
+1. npx create-react-app voter-manager
+2. cd voter-manager
+3. npm install tesseract.js
+4. replace src/App.js with this file (rename to App.jsx if needed) and adjust imports
+5. setup Tailwind (optional) or rely on simple classes
+6. npm start
+*/
+
+import { createWorker } from 'tesseract.js'
+
+const MEMBER_NAME = 'الكابتن طيار / أحمد عبدالغفار الجابري'
+const MEMBER_PHOTO = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="100%" height="100%" fill="white"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" font-size="20" fill="#0b5cff">Ahmed\nAbdelgafar</text></svg>'
+
+function useLocalStorage(key, initial) {
+  const [state, setState] = useState(() => {
+    try {
+      const raw = localStorage.getItem(key)
+      return raw ? JSON.parse(raw) : initial
+    } catch (e) {
+      return initial
+    }
+  })
+  useEffect(() => {
+    localStorage.setItem(key, JSON.stringify(state))
+  }, [key, state])
+  return [state, setState]
+}
+
+export default function App() {
+  const [users, setUsers] = useLocalStorage('vm_users', [
+    { username: 'admin', password: 'admin', role: 'admin' },
+    { username: 'user1', password: 'user1', role: 'user' }
+  ])
+  const [currentUser, setCurrentUser] = useLocalStorage('vm_currentUser', null)
+  const [records, setRecords] = useLocalStorage('vm_records', [])
+
+  // auth form
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+
+  // camera & OCR
+  const videoRef = useRef(null)
+  const canvasRef = useRef(null)
+  const [streamActive, setStreamActive] = useState(false)
+  const [ocrBusy, setOcrBusy] = useState(false)
+  const [lastOcrText, setLastOcrText] = useState('')
+
+  // form fields after OCR
+  const [extractedID, setExtractedID] = useState('')
+  const [extractedName, setExtractedName] = useState('')
+  const [capturedImage, setCapturedImage] = useState(null)
+
+  useEffect(() => {
+    if (!currentUser) stopCamera()
+  }, [currentUser])
+
+  async function startCamera() {
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false })
+      videoRef.current.srcObject = s
+      setStreamActive(true)
+      await videoRef.current.play()
+    } catch (e) {
+      console.error('camera error', e)
+      setError('تعذر الوصول إلى الكاميرا')
+    }
+  }
+  function stopCamera() {
+    try {
+      const s = videoRef.current?.srcObject
+      if (s) {
+        s.getTracks().forEach(t => t.stop())
+        videoRef.current.srcObject = null
+      }
+    } catch (e) { }
+    setStreamActive(false)
+  }
+
+  function handleLogin(e) {
+    e.preventDefault()
+    const u = users.find(x => x.username === username && x.password === password)
+    if (!u) {
+      setError('خطأ في اسم المستخدم أو كلمة المرور')
+      return
+    }
+    setCurrentUser({ username: u.username, role: u.role, displayName: MEMBER_NAME, photo: MEMBER_PHOTO })
+    setError('')
+    // start camera immediately
+    setTimeout(startCamera, 300)
+  }
+
+  function handleLogout() {
+    setCurrentUser(null)
+    stopCamera()
+  }
+
+  async function captureAndOcr() {
+    if (!videoRef.current) return
+    const v = videoRef.current
+    const c = canvasRef.current
+    c.width = v.videoWidth
+    c.height = v.videoHeight
+    const ctx = c.getContext('2d')
+    ctx.drawImage(v, 0, 0, c.width, c.height)
+    const dataUrl = c.toDataURL('image/jpeg', 0.9)
+    setCapturedImage(dataUrl)
+    // run OCR
+    setOcrBusy(true)
+    setLastOcrText('')
+    try {
+      const worker = createWorker({ logger: m => console.log(m) })
+      await worker.load()
+      await worker.loadLanguage('eng+ara')
+      await worker.initialize('eng+ara')
+      const { data: { text } } = await worker.recognize(dataUrl)
+      setLastOcrText(text)
+      // quick heuristics: find 14-digit national id or similar
+      const digits = text.replace(/[^0-9]/g, '')
+      const nidMatch = digits.match(/\d{14}/)
+      if (nidMatch) setExtractedID(nidMatch[0])
+      // try to find Arabic letters for name
+      const nameMatch = text.split('\n').find(line => /[\u0600-\u06FF]/.test(line))
+      if (nameMatch) setExtractedName(nameMatch.trim())
+      await worker.terminate()
+    } catch (e) {
+      console.error(e)
+      setError('حدث خطأ في قراءة البطاقة')
+    }
+    setOcrBusy(false)
+  }
+
+  function saveRecord() {
+    if (!extractedID) { setError('لا يوجد رقم قومي مستخرج') ; return }
+    const r = { id: extractedID, name: extractedName || 'غير معروف', image: capturedImage, by: currentUser.username, ts: Date.now() }
+    const newRecords = [r, ...records]
+    setRecords(newRecords)
+    // reset
+    setExtractedID('')
+    setExtractedName('')
+    setCapturedImage(null)
+    setError('تم الحفظ')
+  }
+
+  // counters
+  const adminTotal = records.length
+  const perUserCounts = users.reduce((acc, u) => {
+    acc[u.username] = records.filter(r => r.by === u.username).length
+    return acc
+  }, {})
+
+  if (!currentUser) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-white text-blue-900 p-4">
+        <div className="w-full max-w-md border rounded-2xl shadow p-6">
+          <div className="flex items-center gap-4 mb-4">
+            <img src={MEMBER_PHOTO} alt="member" className="w-16 h-16 rounded-full border" />
+            <div>
+              <div className="text-sm">مرحباً</div>
+              <div className="font-bold">{MEMBER_NAME}</div>
+            </div>
+          </div>
+          <form onSubmit={handleLogin} className="space-y-3">
+            <div>
+              <label className="block text-xs">اسم المستخدم</label>
+              <input value={username} onChange={e=>setUsername(e.target.value)} className="w-full p-2 border rounded" />
+            </div>
+            <div>
+              <label className="block text-xs">كلمة المرور</label>
+              <input value={password} onChange={e=>setPassword(e.target.value)} type="password" className="w-full p-2 border rounded" />
+            </div>
+            <div className="flex justify-between items-center">
+              <button className="px-4 py-2 rounded bg-blue-600 text-white">دخول</button>
+              <div className="text-xs text-red-600">{error}</div>
+            </div>
+          </form>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="min-h-screen bg-white text-blue-900 p-4">
+      <header className="flex items-center justify-between mb-4">
+        <div className="flex items-center gap-3">
+          <img src={currentUser.photo} alt="me" className="w-12 h-12 rounded-full" />
+          <div>
+            <div className="text-xs">المستخدم</div>
+            <div className="font-bold">{currentUser.displayName}</div>
+            <div className="text-sm">@{currentUser.username} — {currentUser.role}</div>
+          </div>
+        </div>
+        <div>
+          <button onClick={handleLogout} className="px-3 py-2 border rounded">خروج</button>
+        </div>
+      </header>
+
+      <main className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <section className="md:col-span-2 border rounded p-3">
+          <h3 className="font-bold mb-2">كاميرا المسح الضوئي</h3>
+          <div className="relative border rounded overflow-hidden">
+            <video ref={videoRef} className="w-full max-h-96" playsInline muted />
+            <canvas ref={canvasRef} style={{ display: 'none' }} />
+          </div>
+          <div className="flex gap-2 mt-2">
+            <button onClick={captureAndOcr} disabled={!streamActive || ocrBusy} className="px-3 py-2 rounded bg-blue-600 text-white">سجل/سكان</button>
+            <button onClick={stopCamera} className="px-3 py-2 rounded border">أوقف الكاميرا</button>
+            {!streamActive && <button onClick={startCamera} className="px-3 py-2 rounded border">تشغيل الكاميرا</button>}
+            <div className="text-sm self-center">{ocrBusy ? 'جارِ قراءة البطاقة...' : ''}</div>
+          </div>
+
+          {capturedImage && (
+            <div className="mt-3">
+              <h4 className="font-semibold">صورة البطاقة</h4>
+              <img src={capturedImage} alt="captured" className="w-48 border" />
+            </div>
+          )}
+
+          <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-2">
+            <div>
+              <label className="text-xs">الرقم القومي (مستخرج)</label>
+              <input value={extractedID} onChange={e=>setExtractedID(e.target.value)} className="w-full p-2 border rounded" />
+            </div>
+            <div>
+              <label className="text-xs">الاسم (مستخرج)</label>
+              <input value={extractedName} onChange={e=>setExtractedName(e.target.value)} className="w-full p-2 border rounded" />
+            </div>
+          </div>
+
+          <div className="mt-2">
+            <button onClick={saveRecord} className="px-4 py-2 rounded bg-blue-600 text-white">حفظ الناخب</button>
+            <div className="text-sm text-red-600 inline-block ml-3">{error}</div>
+            <div className="mt-2 text-xs">نص OCR: <pre className="whitespace-pre-wrap">{lastOcrText}</pre></div>
+          </div>
+        </section>
+
+        <aside className="border rounded p-3">
+          <h3 className="font-bold mb-2">العدادات</h3>
+          <div className="mb-2">مجموع الناخبين (Admin): <span className="font-semibold">{adminTotal}</span></div>
+          <div className="mb-2">مجموع بواسطة المستخدم {currentUser.username}: <span className="font-semibold">{records.filter(r=>r.by===currentUser.username).length}</span></div>
+          <h4 className="font-semibold mt-3">تفاصيل لكل مستخدم</h4>
+          <ul className="text-sm mt-2">
+            {users.map(u => (
+              <li key={u.username} className="flex justify-between py-1 border-b"> <span>{u.username} ({u.role})</span> <span>{perUserCounts[u.username] || 0}</span> </li>
+            ))}
+          </ul>
+
+          <div className="mt-4">
+            <h4 className="font-semibold">سجل آخر 10</h4>
+            <div className="max-h-44 overflow-auto text-xs mt-2">
+              {records.slice(0,10).map((r, i) => (
+                <div key={i} className="py-2 border-b flex gap-2">
+                  <img src={r.image} alt="thumb" className="w-12 h-8 object-cover" />
+                  <div>
+                    <div className="font-semibold">{r.name}</div>
+                    <div className="text-xs">{r.id} — by {r.by}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </aside>
+      </main>
+    </div>
+  )
+}
